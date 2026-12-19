@@ -4,6 +4,8 @@
     rew run --db PATH (--task FILE | --goal TEXT [--target EA]... [--question TEXT]...)
             [--context TEXT] [--mode strict|free] [--max-calls N]
             [--effort low|high|max] [--model ID] [--timeout SECONDS] [--out FILE]
+                                 --timeout defaults to 600 s, or more when the call
+                                 budget needs it (20 s a call plus 120 s)
     rew --db PATH ...            same as `rew run`
     rew setup                    create or refresh the dsh profile `re-worker`
     rew doctor                   check dsh, the profile, the proxy and ida-mcp
@@ -40,6 +42,11 @@ from backend_dsh import DshBackend, IDA_TOOL_NAMES, MODEL, EFFORT, EFFORTS  # no
 RUNS = os.environ.get("REW_RUNS") or os.path.normpath(
     os.path.join(HERE, "..", "..", "tmp", "rew-runs"))
 DEFAULT_TIMEOUT = 600
+# What a run needs, measured on finished runs: 8-21 s per lookup including the
+# model's own time, then 20-110 s to write the result.
+SECONDS_PER_CALL = 20
+WRITE_UP_SECONDS = 120
+SLOW_CALL_SECONDS = 10  # lookups at least this slow are listed under worker.slowest
 DEFAULT_MAX_CHARS = 6000
 MIN_RETRY_SECONDS = 30
 MAX_FIX_ROUNDS = 3
@@ -206,6 +213,74 @@ def make_run_dir(db):
     return path
 
 
+def needed_seconds(max_calls):
+    """Wall clock a run with this call budget should be given."""
+    return max_calls * SECONDS_PER_CALL + WRITE_UP_SECONDS
+
+
+def soft_deadline(started, timeout):
+    """When lookups close, so that the write-up fits before the hard stop.
+
+    The last fifth of the time or WRITE_UP_SECONDS, whichever is longer, is
+    kept for writing; never more than half of a short timeout.
+    """
+    reserve = min(max(0.2 * timeout, WRITE_UP_SECONDS), 0.5 * timeout)
+    return started + timeout - reserve
+
+
+def tool_time(log):
+    """(seconds spent inside tool calls, the slowest calls) from the guard log."""
+    calls = [r for r in log if r.get("event") == "call" and r.get("allowed")]
+    total = sum(r.get("seconds") or 0 for r in calls)
+    slow = sorted((r for r in calls if (r.get("seconds") or 0) >= SLOW_CALL_SECONDS),
+                  key=lambda r: -r["seconds"])[:3]
+    return round(total, 1), [
+        {"call": r.get("call_no"), "seconds": round(r["seconds"], 1),
+         "code": _clip_code(r)} for r in slow]
+
+
+def _clip_code(rec, n=100):
+    args = rec.get("arguments") or {}
+    text = " ".join(str(args.get("code") or rec.get("tool") or "").split())
+    return text if len(text) <= n else text[:n] + "..."
+
+
+def salvage(log, run_dir):
+    """What a worker that never reported had looked up, written to lookups.json.
+
+    Returns the summary that goes into the printed result. The file holds
+    every relayed call in order with the start of what it returned: enough for
+    the orchestrator to see what was covered and to reuse the lookups, not a
+    substitute for the worker's findings.
+    """
+    rows = []
+    for r in log:
+        if r.get("event") != "call" or not r.get("allowed"):
+            continue
+        row = {"call": r.get("call_no"), "tool": r.get("tool"),
+               "code": (r.get("arguments") or {}).get("code"),
+               "seconds": r.get("seconds")}
+        if r.get("incomplete"):
+            row["answered"] = False
+        else:
+            text = r.get("result") or ""
+            row.update(answered=True, is_error=bool(r.get("is_error")),
+                       result_chars=len(text), result_head=text[:600])
+        rows.append(row)
+    # The log has unanswered calls last (written when the proxy stops); put
+    # them back where they were made. Calls without a number come first.
+    rows.sort(key=lambda r: r["call"] or 0)
+    path = os.path.join(run_dir, "lookups.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(rows, fh, ensure_ascii=False, indent=1)
+    lookups = [r for r in rows if r["tool"] == "execute_python"]
+    answered = [r for r in lookups if r["answered"] and not r.get("is_error")]
+    return {"path": path, "lookups": len(lookups), "answered": len(answered),
+            "unanswered": sum(1 for r in lookups if not r["answered"]),
+            "last": [_clip_code({"arguments": {"code": r["code"]}}, 120)
+                     for r in lookups[-3:]]}
+
+
 def blocked(problems, args, extra=None):
     worker = {"valid": False, "problems": problems, "mode": args.mode or "strict"}
     worker.update(extra or {})
@@ -235,9 +310,23 @@ def cmd_run(args):
         return 2
 
     run_dir = make_run_dir(db)
+    notes = []
+    need = needed_seconds(task["max_calls"])
+    timeout = args.timeout
+    if timeout is None:
+        timeout = max(DEFAULT_TIMEOUT, need)
+    elif timeout < need:
+        notes.append("--timeout %d is short for %d calls: runs take about %d s a "
+                     "lookup plus %d s to write up, so allow %d"
+                     % (timeout, task["max_calls"], SECONDS_PER_CALL, WRITE_UP_SECONDS,
+                        need))
+        sys.stderr.write("rew: %s\n" % notes[-1])
+    started = time.time()
+    deadline = started + timeout
     settings = {"mode": task["mode"], "max_calls": task["max_calls"], "db": db,
                 "run_dir": run_dir, "log": os.path.join(run_dir, "guard.jsonl"),
-                "model": args.model, "effort": args.effort}
+                "model": args.model, "effort": args.effort,
+                "soft_deadline": soft_deadline(started, timeout)}
     model = args.model or MODEL
     effort = args.effort or EFFORT
     prompt = contract.build_prompt(task)
@@ -247,9 +336,7 @@ def cmd_run(args):
         fh.write(prompt)
     backend.write_overlay(settings)
 
-    started = time.time()
-    deadline = started + args.timeout
-    attempts = [backend.run(prompt, settings, args.timeout, tag="1")]
+    attempts = [backend.run(prompt, settings, deadline - time.time(), tag="1")]
     log = read_log(settings["log"])
     clean, problems, raw, extra = evaluate(attempts[0], task, log)
     first = attempts[0]
@@ -312,7 +399,13 @@ def cmd_run(args):
         "reason": attempts[-1]["reason"],
         "audit": report,
         "run_dir": run_dir,
+        "timeout": round(timeout),
     }
+    worker["tool_seconds"], slowest = tool_time(log)
+    if slowest:
+        worker["slowest"] = slowest
+    if notes:
+        worker["notes"] = notes
     if extra["filled"]:
         worker["filled"] = refs.filled_meta(extra["filled"], FILLED_SHOWN)
         if len(extra["filled"]) > FILLED_SHOWN:
@@ -325,6 +418,20 @@ def cmd_run(args):
     if clean is None:
         clean = {"status": "blocked", "summary": "", "findings": [], "unknowns": [],
                  "needs": []}
+    if any(a["timed_out"] for a in attempts):
+        worker["timed_out"] = True
+        if not valid:
+            try:
+                worker["salvage"] = found = salvage(log, run_dir)
+            except OSError as exc:
+                worker["salvage"] = {"error": str(exc)}
+            else:
+                if not clean.get("summary"):
+                    clean = dict(clean, summary=(
+                        "The worker was stopped at the %d s timeout before it "
+                        "reported. %d of its %d lookups were answered; they are in "
+                        "worker.salvage.path, each with the start of its result."
+                        % (round(timeout), found["answered"], found["lookups"])))
     result = dict(clean)
     if not valid:
         worker["raw"] = raw
@@ -423,7 +530,9 @@ def parser():
                      help="budget for the printed result (default %(default)s)")
     run.add_argument("--effort", choices=EFFORTS)
     run.add_argument("--model")
-    run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    run.add_argument("--timeout", type=float,
+                     help="wall clock for the whole run; default %d s, or what the "
+                          "call budget needs if that is more" % DEFAULT_TIMEOUT)
     run.add_argument("--out")
     sub.add_parser("setup", help="create or refresh the re-worker dsh profile")
     sub.add_parser("doctor", help="check the installation")

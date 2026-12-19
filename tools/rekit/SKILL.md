@@ -45,7 +45,7 @@ End the snippet with the call so its dict becomes the tool result. Do not
 | `rekit.find(name=...)` | symbols by substring; imports first, then functions, then data |
 | `rekit.find(string=...)` | strings by content, with the functions that use them |
 | `rekit.find(bytes="FD 7B ?? A9")` | byte pattern with wildcards |
-| `rekit.find(imm=0x9E3779B9)` | instructions using an immediate value |
+| `rekit.find(imm=0x9E3779B9)` | instructions using an immediate value. An address inside the image is not searched (use `rekit.xrefs`); `force=True` overrides |
 | `rekit.disasm(ea, n=40)` | compact disassembly; continue from the returned `next` |
 | `rekit.scan(ea)` | inside one function, or `[ea, end)` with `end=`: direct calls counted by target, plus the number of indirect calls |
 | `rekit.scan(ea, show="imms", min=0x10000)` | the distinct immediates used there, with counts; `mnem=["MOV", "EOR"]` keeps only those instructions |

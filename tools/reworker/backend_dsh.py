@@ -129,18 +129,21 @@ def _yaml_list(items, indent):
 # per-run overlay
 # --------------------------------------------------------------------------
 
-def proxy_command(mode, max_calls, log, db=None, server=None):
+def proxy_command(mode, max_calls, log, db=None, server=None, deadline=None):
     """args for the mcp-ida row: the proxy's own options, then the real server."""
     args = ["--mode", mode, "--max-calls", str(max_calls), "--log", log]
     if db:
         args += ["--db", db]
+    if deadline is not None:
+        args += ["--deadline", "%.0f" % deadline]
     return args + ["--"] + (server or [IDA_MCP, "stdio", "--agent=%s" % AGENT_NAME])
 
 
 def overlay_text(settings, server=None, provider_rows=""):
     """The --patch overlay for one run.
 
-    settings: mode, max_calls, log, db, run_dir, and optionally model, effort.
+    settings: mode, max_calls, log, db, run_dir, and optionally model, effort,
+    soft_deadline (epoch seconds after which the proxy refuses lookups).
     """
     state = os.path.join(settings["run_dir"], "dsh")
     rows = [
@@ -153,7 +156,8 @@ def overlay_text(settings, server=None, provider_rows=""):
         "    command: %s" % _y(PROXY),
         "    args:",
         _yaml_list(proxy_command(settings["mode"], settings["max_calls"],
-                                 settings["log"], settings.get("db"), server), 6),
+                                 settings["log"], settings.get("db"), server,
+                                 settings.get("soft_deadline")), 6),
         "    toolCallTimeoutMs: %d" % TOOL_TIMEOUT_MS,
         "    failOnStartupError: true",
         "    reconnect:",

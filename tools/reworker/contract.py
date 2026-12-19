@@ -187,6 +187,10 @@ def build_prompt(task, help_text=None):
         "the database. If the task calls for one of those, or for a lookup you "
         "cannot make in this mode, describe it under needs and carry on with "
         "the rest.",
+        "- rekit.find(imm=...) and rekit.find(bytes=...) walk the whole database "
+        "and other workers on it wait while they run: use them sparingly, one per "
+        "call. For the users of an address call rekit.xrefs(ea), not find(imm=); "
+        "inside one function call rekit.scan(ea, imm=...).",
         "- A refused call comes back as an error whose text says why. Read it and "
         "change approach; do not repeat the same call.",
         "- Stay on the task. Interesting side discoveries go in one line under "
@@ -219,7 +223,7 @@ def build_prompt(task, help_text=None):
         "",
         RESULT_SHAPE,
         "",
-        "Use status \"partial\" if you ran out of calls or answered only some "
+        "Use status \"partial\" if you ran out of calls or time or answered only some "
         "questions, and \"blocked\" if you could not start (for example the "
         "database would not open); explain either under unknowns.",
     ]

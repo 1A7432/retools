@@ -20,6 +20,14 @@ import backend_dsh  # noqa: E402
 import contract  # noqa: E402
 
 
+def said(message):
+    """Text of a chat message whose content is a string or a list of text blocks."""
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content if isinstance(b, dict))
+    return content or ""
+
+
 def run():
     bad = []
     checks = [0]
@@ -111,19 +119,23 @@ def run():
         with open(os.path.join(tmp, "llm", reqs[-1])) as fh:
             last = json.load(fh)
         expect("the fix prompt went to the same conversation",
-               last["messages"][-1]["content"].startswith("Your reply could not be accepted")
+               said(last["messages"][-1]).startswith("Your reply could not be accepted")
                and any("rekit" in str(m.get("content")) for m in last["messages"]))
         tool_msgs = [m for m in last["messages"] if m.get("role") == "tool"]
         shown = json.dumps(tool_msgs)
         expect("the model saw the call number above the result",
                "[call 1 of 4] quote values from this result as {{1.path}}" in shown
                and "sub_401000" in shown and shown.count("[call ") == 1, shown[:1500])
+        expect("the model saw how long lookups stay open", "Lookups close in " in shown,
+               shown[:1500])
         log = [json.loads(l) for l in open(os.path.join(w["run_dir"], "guard.jsonl"))]
         expect("call number in the guard log", [r.get("call_no") for r in log
                if r.get("tool") == "execute_python"] == [1, None], log)
         starts = [r for r in log if r.get("event") == "start"]
         expect("proxy started with this run's settings", starts and all(
             s["mode"] == "strict" and s["max_calls"] == 4 and s["db"] == db for s in starts))
+        expect("proxy started with the run's soft deadline", starts and all(
+            0 < s.get("deadline", 0) - time.time() < 600 for s in starts), starts)
         expect("dsh session kept in the run dir",
                os.path.isdir(os.path.join(w["run_dir"], "dsh", "sessions")))
     after = set(os.listdir(sessions)) if os.path.isdir(sessions) else set()

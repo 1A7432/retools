@@ -28,6 +28,10 @@ STRICT_OK = [
     '{"n": rekit.scan(0x1a2b3c0, to="_syscall", reg="w0", limit=40), '
     '"s": rekit.decode("sub_2F4D10", limit=20)}',
     'rekit.fn(0x1000, decode=False)',
+    'rekit.find(imm=0x9E3779B9)',
+    'rekit.find(imm=0x612340, force=True)',
+    '{"a": rekit.find(bytes="FD 7B ?? A9"), "b": rekit.find(string="http"), '
+    '"c": rekit.find(name="sub_"), "d": rekit.scan(0x1000, imm=5), "e": rekit.xrefs(0x2000)}',
     'rekit.emu("sub_1002660", args=[{"bytes": "00 11"}, {"out": 16}], '
     'init=["sub_1002480", 0x1002890, {"func": "sub_1002A00", "args": [3, {"out": 8, "name": "seed"}], '
     '"replace": {"sub_1001000": {"stub": "malloc"}}}])',
@@ -55,6 +59,8 @@ STRICT_BAD = [
     "rekit.notes(0x1000)",
     "rekit.image(0x1000)",
     "this is not python",
+    '{"a": rekit.find(imm=0x612340), "b": rekit.find(imm=0x612348)}',
+    'a = rekit.find(imm=1)\nb = rekit.find(bytes="00 11")\n[a, b]',
 ]
 
 FREE_OK = STRICT_OK + [
@@ -167,11 +173,19 @@ def run():
                                                      "instance_id": None}, mode, db=DB)
         if not ok:
             bad.append(("%s allows an explicit null instance_id" % mode, "", why))
+    ok, why = guard.check_ida("execute_python", {
+        "code": '{"a": rekit.find(imm=0x612340), "b": rekit.find(imm=0x612348)}'}, "strict")
+    if ok or "rekit.xrefs" not in why or "rekit.scan" not in why:
+        bad.append(("two database-wide searches name the alternatives", "", why))
+    ok, why = guard.check_ida("execute_python", {
+        "code": 'import rekit\n[rekit.find(imm=1), rekit.find(imm=2)]'}, "free")
+    if not ok:
+        bad.append(("free mode does not count searches", "", why))
     if hasattr(guard, "main"):
         bad.append(("guard.main is gone", "", "the hook entry point was replaced by guardproxy"))
 
     total = (len(STRICT_OK) + len(STRICT_BAD) + len(FREE_OK) + len(FREE_BAD)
-             + len(TOOLS) + 23)
+             + len(TOOLS) + 25)
     for item in bad:
         print("FAIL: %s\n    %s\n    %s" % item)
     print("%d checks, %d failed" % (total, len(bad)))

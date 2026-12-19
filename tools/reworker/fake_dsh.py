@@ -10,6 +10,7 @@ headless run. A run plays the next attempt of the scenario:
     {"attempts": [
       {"steps": [
          {"call": "mcp__ida__execute_python", "input": {...}, "result": "text",
+          "seconds": 12.5,
           "proxy": "allowed" | "refused" | "none" | "leak",
           "status": "completed" | "error", "error": {...}},
          {"text": "the reply"}],
@@ -115,6 +116,8 @@ def main():
                 rec = {"event": "call", "tool": raw, "arguments": step.get("input", {}),
                        "allowed": True, "reason": "", "result": result,
                        "is_error": step.get("status") == "error", "source": "ida-mcp"}
+                if "seconds" in step:
+                    rec["seconds"] = step["seconds"]
                 if raw == "execute_python":      # numbered like the real proxy
                     with open(log) as fh:
                         rec["call_no"] = 1 + sum(

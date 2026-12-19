@@ -64,6 +64,11 @@ BANNED_BUILTINS = {"eval", "exec", "compile", "__import__", "open", "input",
                    "vars"}
 
 
+# strict mode: database-wide searches allowed in one execute_python call. They
+# run one after another inside IDA, which serves every worker on the database.
+MAX_WIDE_SEARCHES = 1
+
+
 class Denied(Exception):
     pass
 
@@ -174,6 +179,21 @@ def check_strict(code, session_names=("rekit", "sys")):
                 names.add(target.id)
         else:
             raise Denied("%s statements" % type(stmt).__name__.lower())
+    wide = sum(1 for node in ast.walk(tree) if _is_wide_search(node))
+    if wide > MAX_WIDE_SEARCHES:
+        raise Denied("%d database-wide searches (rekit.find with imm= or bytes=) in one "
+                     "call; at most %d. Each can take tens of seconds on a large "
+                     "database and every other worker on it waits meanwhile. For the "
+                     "users of an address call rekit.xrefs(ea); inside one function "
+                     "call rekit.scan(ea, imm=...)" % (wide, MAX_WIDE_SEARCHES))
+
+
+def _is_wide_search(node):
+    """rekit.find(imm=...) or rekit.find(bytes=...): a walk over the whole database."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "find" and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "rekit"
+            and any(kw.arg in ("imm", "bytes") for kw in node.keywords))
 
 
 # --------------------------------------------------------------------------

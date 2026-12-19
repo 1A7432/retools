@@ -66,6 +66,9 @@ An address argument may be an int, "0x1234", a symbol name, or a ref string.
                                     also lists functions that only take the
                                     address [addr] and pointers in data [data]
   rekit.find(name=..|string=..|bytes=..|imm=..)   one criterion, regex=True ok
+                                    imm= and bytes= walk the whole database:
+                                    for users of an address use rekit.xrefs,
+                                    inside one function rekit.scan(ea, imm=..)
   rekit.disasm(ea, n=40)            compact disassembly, continue with "next"
   rekit.scan(ea)                    inside one function, or [ea, end) with end=:
                                     direct calls counted by target. For code
@@ -1138,11 +1141,13 @@ def _fn_users(ea, top=3):
 
 @_api
 def find(name=None, string=None, bytes=None, imm=None, limit=20, regex=False,
-         max_chars=BUDGET, seconds=20, wide=None):
+         max_chars=BUDGET, seconds=20, wide=None, force=False):
     """Search by symbol name, string content, byte pattern, or immediate.
 
     String search covers C strings, plus UTF-16 for PE files; wide=True adds
     UTF-16 for other formats (slow to index on very large databases).
+    imm= of an address inside the image is answered without a search unless
+    force=True: such a search usually finds nothing and cannot be interrupted.
     """
     given = [k for k, v in (("name", name), ("string", string), ("bytes", bytes),
                             ("imm", imm)) if v is not None]
@@ -1196,7 +1201,21 @@ def find(name=None, string=None, bytes=None, imm=None, limit=20, regex=False,
                 break
             ea += 1
     else:
-        value = imm if isinstance(imm, int) else int(str(imm), 0)
+        value = _int(imm, "imm")
+        # Small values are constants even when an image is loaded at 0.
+        if not force and value >= 0x10000 and ida_segment.getseg(value) is not None:
+            # Code reaches an address through a reference IDA has resolved
+            # (on arm64 an ADRP/ADD pair), not as one immediate, and
+            # ida_search.find_imm with nothing to find walks the whole database
+            # in one call: on a large one that is tens of seconds during which
+            # every other session on this database waits.
+            return {"query": {"imm": imm}, "total": 0, "hits": [],
+                    "note": "%#x is an address in this image (%s), so it was not "
+                            "searched as an immediate: use rekit.xrefs(%#x) for its "
+                            "users. If you mean the constant, force=True searches "
+                            "anyway (slow on a large database, and it holds up "
+                            "everything else running on it)"
+                            % (value, _seg(value), value)}
         ea = ida_ida.inf_get_min_ea()
         while True:
             ea, _op = ida_search.find_imm(ea, ida_search.SEARCH_DOWN, value)
@@ -1899,6 +1918,12 @@ def selftest(n=30, seed=1):
         fails.append("unknown symbol should be an error")
     if "error" not in find():
         fails.append("find() without a criterion should be an error")
+    if pool:
+        res = find(imm=pool[0])
+        if check("find imm of an address", res) and (res.get("hits")
+                                                     or "rekit.xrefs" not in res.get("note", "")):
+            fails.append("find(imm=<address in the image>) should point at rekit.xrefs "
+                         "instead of searching: %r" % (res,))
     cards = sorted(card_chars)
     return {
         "rekit": __version__, "functions_tested": len(pool), "failures": fails,

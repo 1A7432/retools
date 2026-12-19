@@ -18,13 +18,15 @@ DB = "/x/samples/a.bin"
 class Session:
     """A proxy with a fake server behind it, driven one frame at a time."""
 
-    def __init__(self, tmp, mode="strict", max_calls=3, server_args=(), db=DB):
+    def __init__(self, tmp, mode="strict", max_calls=3, server_args=(), db=DB,
+                 proxy_args=()):
         self.log = os.path.join(tmp, "guard.jsonl")
         self.record = os.path.join(tmp, "server-%d.jsonl" % time.time_ns())
         cmd = [sys.executable, PROXY, "--mode", mode, "--max-calls", str(max_calls),
                "--log", self.log]
         if db:
             cmd += ["--db", db]
+        cmd += list(proxy_args)
         cmd += ["--", sys.executable, FAKE, "--record", self.record] + list(server_args)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
@@ -105,7 +107,48 @@ def run():
     expect("label: small budgets warn on the call before last",
            "1 call left" in gp.call_label(3, 4) and "left" not in gp.call_label(2, 4))
 
+    expect("label: no deadline, no time", "Lookups" not in gp.call_label(3, 25))
+    expect("label: time left is shown after the unchanged head",
+           gp.call_label(3, 25, 400).startswith("[call 3 of 25] quote values")
+           and "Lookups close in 400 s" in gp.call_label(3, 25, 400)
+           and "depends on" not in gp.call_label(3, 25, 400))
+    expect("label: little time left says to wrap up",
+           "Lookups close in 45 s: make only" in gp.call_label(3, 25, 45))
+    expect("label: time and a low budget are both said",
+           "1 call left" in gp.call_label(24, 25, 300)
+           and "Lookups close in 300 s" in gp.call_label(24, 25, 300))
+    expect("label: past the deadline says to write", "Time is up" in gp.call_label(3, 25, -2))
+    expect("label: the last call keeps its own message",
+           "last call" in gp.call_label(25, 25, 300)
+           and "Lookups" not in gp.call_label(25, 25, 300))
+
     with tempfile.TemporaryDirectory() as tmp:
+        # -- soft deadline --------------------------------------------------------
+        td = os.path.join(tmp, "deadline")
+        os.makedirs(td)
+        s = Session(td, max_calls=5, proxy_args=["--deadline", "%d" % (time.time() + 600)])
+        r = s.call("execute_python", code="rekit.fn(0x401000)")
+        expect("before the deadline calls are relayed and say the time left",
+               not r["result"]["isError"] and "Lookups close in 5" in text(r), text(r)[:200])
+        expect("clean exit with a deadline", s.close() == 0)
+        expect("start record carries the deadline",
+               [r.get("deadline") for r in s.log_records() if r["event"] == "start"][0] > time.time())
+        s = Session(td, max_calls=5, proxy_args=["--deadline", "%d" % (time.time() - 5)])
+        r = s.call("execute_python", code="rekit.fn(0x401000)")
+        expect("after the deadline lookups are refused with the write-up message",
+               r["result"]["isError"] and "time is nearly up" in text(r)
+               and "result JSON now" in text(r), r)
+        r = s.call("list_databases")
+        expect("other tools are not closed by the deadline", not r["result"]["isError"])
+        expect("clean exit after a deadline refusal", s.close() == 0)
+        expect("a deadline refusal never reaches the server",
+               s.server_calls() == ["list_databases"], s.server_calls())
+        late = [r for r in s.log_records() if r["event"] == "call"
+                and r["tool"] == "execute_python"][-1]
+        expect("a deadline refusal is logged and uses no budget",
+               late["allowed"] is False and late.get("deadline") is True
+               and late.get("call_no") is None and late["budget_used"] == 1, late)
+
         # -- list filtering, refusal shape, budget, log ------------------------
         s = Session(tmp, max_calls=2, server_args=["--big", "20000"])
         init = s.request("initialize", {"protocolVersion": "2025-06-18"})

@@ -237,6 +237,50 @@ def run():
         expect("timeout stops the worker", rc == 1 and not w["valid"] and w["seconds"] < 30
                and any("timed out" in p for p in w["problems"]) and w["attempts"] == 1, w)
 
+        expect("timeout is flagged", w.get("timed_out") is True and w["timeout"] == 2, w)
+        slow = dict(CALL, seconds=31.5, input={"code": "rekit.find(imm=0x1234)"})
+        rc, out, err = e.rew("--db", e.db, "--goal", "g", "--timeout", "2", scenario={
+            "attempts": [attempt([OPEN, dict(CALL, seconds=0.4), slow], sleep=60)]})
+        w = out["worker"]
+        sal = w.get("salvage") or {}
+        expect("a timeout without a reply keeps what was looked up",
+               rc == 1 and out["status"] == "blocked" and not out["findings"]
+               and sal.get("lookups") == 2 and sal.get("answered") == 2
+               and sal.get("unanswered") == 0 and len(sal.get("last", [])) == 2
+               and "2 of its 2 lookups" in out["summary"], out)
+        with open(sal["path"]) as fh:
+            rows = json.load(fh)
+        expect("lookups.json lists every relayed call with the start of its result",
+               [r["tool"] for r in rows] == ["open_database", "execute_python", "execute_python"]
+               and rows[1]["code"] == "rekit.fn(0x401000)" and rows[1]["call"] == 1
+               and rows[1]["result_head"].startswith('{"fn": "sub_401000"')
+               and len(rows[1]["result_head"]) == 600 and rows[1]["result_chars"] > 9000, rows)
+        expect("time inside tools and the slowest call are reported",
+               w["tool_seconds"] == 31.9 and w["slowest"] == [
+                   {"call": 2, "seconds": 31.5, "code": "rekit.find(imm=0x1234)"}], w)
+        expect("a short timeout for the budget is noted",
+               any("--timeout 2 is short for 25 calls" in n and "allow 620" in n
+                   for n in w.get("notes", [])) and "is short for" in err, (w, err))
+
+        # -- default timeout follows the call budget, lookups close ahead of it ---------
+        import time as _time
+        for extra, want, reserve in (([], 620, 124), (["--max-calls", "45"], 1020, 204),
+                                     (["--max-calls", "7"], 600, 120),
+                                     (["--max-calls", "45", "--timeout", "100"], 100, 50)):
+            before_run = _time.time()
+            rc, out, _ = e.rew("--db", e.db, "--goal", "g", *extra, scenario={"attempts": [good]})
+            w = out["worker"]
+            overlay = e.invocations()[-1]["overlay"].split("\n")
+            closes = float(json.loads(overlay[overlay.index('      - "--deadline"') + 1]
+                                      .strip()[2:]))
+            expect("timeout %s for %s" % (want, extra or "defaults"),
+                   rc == 0 and w["timeout"] == want and "timed_out" not in w
+                   and "salvage" not in w and w["tool_seconds"] == 0 and "slowest" not in w
+                   and ("notes" in w) == (want == 100), w)
+            expect("lookups close %d s before the stop for %s" % (reserve, extra or "defaults"),
+                   -2 <= closes - (before_run + want - reserve) <= 15,
+                   closes - (before_run + want - reserve))
+
         # -- dsh fails without a final event --------------------------------------------
         rc, out, _ = e.rew("--db", e.db, "--goal", "g", scenario={"attempts": [
             attempt([{"text": ""}], exit=1, no_final=True, usage=False)]})

@@ -12,6 +12,10 @@ a child and relays newline-delimited JSON-RPC both ways, except that:
 - after --max-calls allowed execute_python calls, further ones are refused
   with a message telling the model to write its result. The count is read back
   from the log at start-up, so a restarted proxy keeps the same budget;
+- with --deadline (epoch seconds), execute_python calls made after it are
+  refused the same way and use no budget, and each result's label says how
+  long lookups stay open. rew sets it ahead of its own timeout so that the
+  worker has time left to write its result;
 - one JSON line per tool call is appended to --log: tool, arguments, decision,
   and the full result text;
 - every execute_python call that is relayed gets a number, `call_no` in the
@@ -50,6 +54,7 @@ CLIENT_METHODS = {"initialize", "ping", "tools/list", "tools/call",
                   "resources/list", "resources/templates/list", "prompts/list",
                   "logging/setLevel"}
 CHILD_GRACE = 20        # seconds the child gets to release its database lease
+HURRY_SECONDS = 90      # below this, the call label tells the worker to wrap up
 
 
 def budget_message(used):
@@ -58,8 +63,17 @@ def budget_message(used):
             "status \"partial\" and list what is still open under unknowns." % used)
 
 
-def call_label(n, max_calls):
-    """The line shown above execute_python result number n."""
+def deadline_message(used):
+    return ("time is nearly up: lookups are closed after %d execute_python calls. Do "
+            "not call any more tools. Write your result JSON now with what you have; "
+            "use status \"partial\" and list what is still open under unknowns." % used)
+
+
+def call_label(n, max_calls, seconds_left=None):
+    """The line shown above execute_python result number n.
+
+    seconds_left: time until lookups are refused (the run's soft deadline).
+    """
     left = max_calls - n
     note = ""
     if left <= 0:
@@ -69,6 +83,14 @@ def call_label(n, max_calls):
         # there is still room to choose the lookups that matter.
         note = (". %d call%s left: make only the lookups your answer still "
                 "depends on, then write the result JSON" % (left, "" if left == 1 else "s"))
+    if seconds_left is not None and left > 0:
+        if seconds_left <= 0:
+            note = ". Time is up for lookups: write the result JSON now"
+        elif seconds_left <= HURRY_SECONDS:
+            note += (". Lookups close in %d s: make only the ones your answer still "
+                     "depends on" % seconds_left)
+        else:
+            note += ". Lookups close in %d s" % seconds_left
     return ("[call %d of %d] quote values from this result as {{%d.path}}, "
             "e.g. {{%d.ret}}%s\n" % (n, max_calls, n, n, note))
 
@@ -104,12 +126,15 @@ def count_budget(log_path):
 
 class Proxy:
     def __init__(self, mode, max_calls, log_path, command, db=None,
-                 stdin=None, stdout=None):
+                 stdin=None, stdout=None, deadline=None):
         self.mode = mode
         self.max_calls = max_calls
         self.log_path = log_path
         self.command = command
         self.db = db
+        # Epoch seconds after which execute_python is refused, so that the
+        # worker still has time to write its result before rew stops it.
+        self.deadline = deadline
         self.stdin = stdin or sys.stdin.buffer
         self.stdout = stdout or sys.stdout.buffer
         self.lock = threading.Lock()
@@ -202,6 +227,10 @@ class Proxy:
                 if self.used >= self.max_calls:
                     allowed = False
                     reason = budget_message(self.used)
+                elif self.deadline is not None and time.time() >= self.deadline:
+                    allowed = False
+                    reason = deadline_message(self.used)
+                    record["deadline"] = True
                 else:
                     self.used += 1
                     record["call_no"] = self.used
@@ -264,8 +293,10 @@ class Proxy:
                 # The number goes in a block of its own ahead of the result, so
                 # the result text (and structuredContent) stay exactly as
                 # ida-mcp sent them; the log above has them unlabelled.
+                left = None if self.deadline is None \
+                    else int(self.deadline - time.time())
                 res["content"] = [{"type": "text", "text": call_label(
-                    record["call_no"], self.max_calls)}] + res["content"]
+                    record["call_no"], self.max_calls, left)}] + res["content"]
         self.to_client(msg)
 
     # -- threads ---------------------------------------------------------------
@@ -332,7 +363,8 @@ class Proxy:
             self.fail("cannot start %s: %s" % (self.command[0], exc))
             return 1
         self.log({"event": "start", "mode": self.mode, "max_calls": self.max_calls,
-                  "budget_used": self.used, "db": self.db, "command": self.command})
+                  "budget_used": self.used, "db": self.db, "command": self.command,
+                  "deadline": self.deadline})
 
         def on_term(signum, _frame):
             self.closing = True
@@ -444,6 +476,8 @@ def main(argv=None):
     parser.add_argument("--max-calls", type=int, required=True)
     parser.add_argument("--log", required=True)
     parser.add_argument("--db")
+    parser.add_argument("--deadline", type=float,
+                        help="epoch seconds after which execute_python is refused")
     opts = parser.parse_args(argv[:split])
     command = argv[split + 1:]
     if not command:
@@ -452,7 +486,8 @@ def main(argv=None):
     if opts.max_calls < 0:
         sys.stderr.write("guardproxy: --max-calls must be >= 0\n")
         return 2
-    return Proxy(opts.mode, opts.max_calls, opts.log, command, opts.db).run()
+    return Proxy(opts.mode, opts.max_calls, opts.log, command, opts.db,
+                 deadline=opts.deadline).run()
 
 
 if __name__ == "__main__":

@@ -70,8 +70,16 @@ Options: `--mode strict|free`, `--max-calls N` (hard budget of execute_python
 calls, default 25), `--max-findings N` (default 8), `--max-chars N` (budget
 for the printed result, default 6000), `--effort low|high|max` (default high),
 `--model ID`, `--context TEXT`, `--question TEXT` (repeatable),
-`--timeout SECONDS` (wall clock for the whole run, default 600), `--out FILE`.
+`--timeout SECONDS` (wall clock for the whole run), `--out FILE`.
 Command-line values override the task file.
+
+Without `--timeout` a run gets 600 seconds, or `max_calls x 20 + 120` when
+that is more (1020 for 45 calls): finished runs took 8 to 21 seconds a lookup,
+the model's own time included, then 20 to 110 seconds to write the result. A
+shorter `--timeout` is accepted and noted under `worker.notes`. Lookups close
+before the timeout, at the last fifth of it or 120 seconds, whichever is
+longer: from then on the worker is told to write up, and each result it sees
+says how long lookups stay open.
 
 Write the task the way you would brief a capable colleague who has never seen
 this binary: what you want to know, which addresses to start from, what you
@@ -112,8 +120,15 @@ practice: it is what made that mismatch visible.
 
 To run several at once, start each `rew` in the background with its own
 `--out result-N.json` and read the files when they finish. Five workers at
-once on one database ran without trouble; they share ida-mcp's idalib worker,
-so each lookup is serialised there, which is not the slow part.
+once on one database share ida-mcp's idalib worker, so their lookups run one
+after another. Ordinary lookups take well under a second, and that is not the
+slow part. A database-wide search is: `rekit.find(imm=...)` that finds nothing
+walked a 1.7 GB database for about 30 seconds a value, and five workers lost
+nine of their fifteen minutes waiting behind one worker's searches. Strict
+mode therefore allows one `find(imm=)` or `find(bytes=)` per call, and
+`find(imm=)` of an address in the image answers at once by pointing to
+`rekit.xrefs`. When a run is slow, `worker.tool_seconds` and `worker.slowest`
+say whether the time went into lookups.
 
 ### Modes
 
@@ -165,6 +180,7 @@ as an error it can read, and once the budget is spent every further
     "unmatched": {"total": 1, "asked": true, "values": [
       {"value": "7b1c0e9f33a2…2c3d4e5f", "chars": 32, "in": ["findings[2].claim"]}]},
     "run_dir": ".../tmp/rew-runs/20261114-052756-sample.bin-428c",
+    "timeout": 600, "tool_seconds": 3.1,
     "ledger": {"path": ".../findings/sample.bin.jsonl", "ids": ["f-37111591a2", "..."]}
   }
 }
@@ -173,6 +189,15 @@ as an error it can read, and once the budget is spent every further
 `rew run` prints the result as one line of JSON. Exit code: 0 valid, 1 invalid
 result (including timeout), 2 the worker did not start (bad task, missing
 database, profile missing: run `rew setup`), 3 audit failure.
+
+`worker.tool_seconds` is the time spent inside tool calls; lookups of ten
+seconds or more are listed under `worker.slowest` (at most three). A run
+stopped at the timeout has `worker.timed_out: true`. If it had not reported by
+then, the status is `blocked`, and `worker.salvage` says how many lookups were
+answered and gives the path of `lookups.json` in the run directory: every
+relayed call in order, with its code and the first 600 characters of its
+result. Read that before re-running the task; it shows how far the worker got
+and saves repeating its lookups.
 
 The worker is asked for a short answer: the direct answer in `summary`, at
 most `max_findings` findings with one- or two-sentence claims, and evidence
